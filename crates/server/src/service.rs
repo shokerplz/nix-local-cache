@@ -155,7 +155,7 @@ impl BuildService {
     }
 
     async fn load_jobs_from_db(&self) -> Result<()> {
-        let rows = sqlx::query("SELECT * FROM jobs ORDER BY id LIMIT 100")
+        let rows = sqlx::query("SELECT * FROM jobs")
             .fetch_all(&self.db_pool)
             .await?;
 
@@ -527,7 +527,6 @@ impl BuildService {
         retention_days: u32,
         sweep_guard: Option<OwnedRwLockWriteGuard<()>>,
     ) -> Result<gc::GcReport> {
-        // Not `self.jobs`: it only holds the subset loaded at startup.
         let rows = sqlx::query("SELECT id, created_at, started_at, target_type, results FROM jobs")
             .fetch_all(&self.db_pool)
             .await?;
@@ -889,11 +888,9 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    #[tokio::test]
-    async fn gc_takes_roots_from_the_database_and_counts_a_restart_as_a_new_build() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = |name: &str| dir.path().join(name).to_string_lossy().to_string();
-        let settings = Settings {
+    fn test_settings(dir: &Path) -> Settings {
+        let at = |name: &str| dir.join(name).to_string_lossy().to_string();
+        Settings {
             flake_path: ".".into(),
             cache_dir: at("cache"),
             log_dir: at("log"),
@@ -908,8 +905,51 @@ mod tests {
             builders: None,
             manifest_dir: at("manifests"),
             gc_retention_days: Some(30),
+        }
+    }
+
+    #[tokio::test]
+    async fn every_job_in_the_database_is_loaded_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _queue) = BuildService::new(test_settings(dir.path()), Arc::new(nix::NixOps))
+            .await
+            .unwrap();
+        service.init().await.unwrap();
+
+        let job = |id: u128, status: JobStatus| Job {
+            id: Uuid::from_u128(id),
+            hosts: vec!["host1".into()],
+            status,
+            status_message: None,
+            created_at: Local::now(),
+            started_at: None,
+            finished_at: None,
+            log_path: "job.log".into(),
+            flake_ref: ".".into(),
+            target_type: BuildTarget::Nixos,
+            timeout_seconds: 60,
+            results: None,
+            current_host: None,
         };
-        let (service, _queue) = BuildService::new(settings, Arc::new(nix::NixOps))
+        for id in 0..150 {
+            let job = job(id, JobStatus::Completed);
+            service.insert_job_into_db(&job).await.unwrap();
+        }
+        // Sorts last by id, and was cut off by the restart.
+        let interrupted = job(u128::MAX, JobStatus::Running);
+        service.insert_job_into_db(&interrupted).await.unwrap();
+
+        service.load_jobs_from_db().await.unwrap();
+
+        assert_eq!(service.jobs.len(), 151);
+        let interrupted = service.jobs.get(&interrupted.id).unwrap();
+        assert!(matches!(interrupted.status, JobStatus::Failed));
+    }
+
+    #[tokio::test]
+    async fn gc_takes_roots_from_the_database_and_counts_a_restart_as_a_new_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _queue) = BuildService::new(test_settings(dir.path()), Arc::new(nix::NixOps))
             .await
             .unwrap();
         service.init().await.unwrap();
