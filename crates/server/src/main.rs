@@ -1,6 +1,7 @@
 mod api;
 mod config;
 mod gc;
+mod joblog;
 mod logging;
 mod nix;
 mod service;

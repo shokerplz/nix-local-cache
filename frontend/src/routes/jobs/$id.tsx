@@ -31,10 +31,11 @@ function JobDetails() {
 
   const isRunning = job?.status === 'Running' || job?.status === 'Queued'
 
-  const { lines, totalLines, isLoading: isLoadingLogs, hasMore, loadMoreAbove } = useBatchedLogs(
+  const { lines, firstLine, isLoading: isLoadingLogs, loadMoreAbove } = useBatchedLogs(
     id,
     isRunning
   )
+  const hasMore = firstLine > 0
 
   const cancelMutation = useMutation({
     mutationFn: async () => {
@@ -131,20 +132,20 @@ function JobDetails() {
 
       <div className="space-y-2">
         <div className="text-sm text-muted-foreground">
-          {totalLines > 0 && (
+          {lines.length > 0 && (
             <span>
-              Showing {lines.length} of {totalLines} log lines
+              Showing {lines.length} of {firstLine + lines.length} log lines
               {hasMore && ' (scroll up to load more)'}
             </span>
           )}
         </div>
         <Terminal
           lines={lines}
+          firstLine={firstLine}
           className="h-[600px]"
           isLoading={isLoadingLogs}
           hasMore={hasMore}
           onScrollTop={loadMoreAbove}
-          autoScroll={isRunning}
         />
       </div>
     </div>

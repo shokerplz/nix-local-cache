@@ -1,44 +1,45 @@
-import React, { useEffect, useRef } from "react";
+import React, { useLayoutEffect, useRef } from "react";
 import { cn } from "../../lib/utils";
 import { Loader2 } from "lucide-react";
 
 interface TerminalProps extends React.HTMLAttributes<HTMLDivElement> {
   lines: string[];
+  /** Line number of the first line, which drops when earlier lines are added. */
+  firstLine: number;
   isLoading?: boolean;
   hasMore?: boolean;
   onScrollTop?: () => void;
-  autoScroll?: boolean;
 }
 
+const isAtBottom = (element: HTMLElement) =>
+  element.scrollHeight - element.scrollTop - element.clientHeight < 10;
+
 export const Terminal = React.forwardRef<HTMLDivElement, TerminalProps>(
-  ({ className, lines, isLoading = false, hasMore = false, onScrollTop, autoScroll = true, ...props }, ref) => {
-    const bottomRef = useRef<HTMLDivElement>(null);
+  ({ className, lines, firstLine, isLoading = false, hasMore = false, onScrollTop, ...props }, ref) => {
     const containerRef = useRef<HTMLDivElement>(null);
-    const prevScrollHeightRef = useRef<number>(0);
+    const isAtBottomRef = useRef(true);
+    const prevRef = useRef({ firstLine: 0, scrollHeight: 0 });
 
-    useEffect(() => {
-      if (autoScroll) {
-        bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-      }
-    }, [lines, autoScroll]);
-
-    // Preserve scroll position when loading earlier content
-    useEffect(() => {
-      if (!containerRef.current) return;
-
+    // Follow new lines only when at the bottom, and keep the same lines in view
+    // when earlier ones are added above
+    useLayoutEffect(() => {
       const container = containerRef.current;
-      const prevScrollHeight = prevScrollHeightRef.current;
+      if (!container) return;
 
-      if (prevScrollHeight > 0 && container.scrollHeight > prevScrollHeight) {
-        const scrollDiff = container.scrollHeight - prevScrollHeight;
-        container.scrollTop += scrollDiff;
+      if (isAtBottomRef.current) {
+        container.scrollTop = container.scrollHeight;
+      } else if (firstLine < prevRef.current.firstLine) {
+        container.scrollTop += container.scrollHeight - prevRef.current.scrollHeight;
       }
 
-      prevScrollHeightRef.current = container.scrollHeight;
-    }, [lines]);
+      prevRef.current = { firstLine, scrollHeight: container.scrollHeight };
+      // A restarted job has a short new log, which cannot send a scroll event
+      isAtBottomRef.current = isAtBottom(container);
+    }, [lines, firstLine]);
 
     const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
       const container = e.currentTarget;
+      isAtBottomRef.current = isAtBottom(container);
 
       // Check if scrolled to top (within 50px threshold)
       if (container.scrollTop < 50 && hasMore && !isLoading && onScrollTop) {
@@ -57,7 +58,7 @@ export const Terminal = React.forwardRef<HTMLDivElement, TerminalProps>(
           }
         }}
         className={cn(
-          "bg-black text-green-400 font-mono p-4 rounded-lg overflow-auto max-h-[600px] text-sm",
+          "bg-black text-green-400 font-mono p-4 rounded-lg overflow-auto [overflow-anchor:none] max-h-[600px] text-sm",
           className
         )}
         onScroll={handleScroll}
@@ -70,11 +71,10 @@ export const Terminal = React.forwardRef<HTMLDivElement, TerminalProps>(
           </div>
         )}
         {lines.map((line, i) => (
-          <div key={i} className="whitespace-pre-wrap break-all">
+          <div key={firstLine + i} className="whitespace-pre-wrap break-all">
             {line}
           </div>
         ))}
-        <div ref={bottomRef} />
       </div>
     );
   }

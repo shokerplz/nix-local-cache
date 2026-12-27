@@ -263,7 +263,7 @@ async fn run_cmd_logged(cmd_name: &str, args: &[&str], log_file: &mut File) -> R
     let stderr = child.stderr.take().context("Failed to capture stderr")?;
 
     let mut reader = BufReader::new(stderr);
-    let mut line = String::new();
+    let mut line = Vec::new();
 
     let stdout_handle = tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
@@ -274,12 +274,14 @@ async fn run_cmd_logged(cmd_name: &str, args: &[&str], log_file: &mut File) -> R
 
     loop {
         line.clear();
-        let n = reader.read_line(&mut line).await?;
+        let n = reader.read_until(b'\n', &mut line).await?;
         if n == 0 {
             break;
         }
         let timestamp = Local::now().format("%F %H:%M:%S.%3f");
-        let stamped_line = format!("[{}] {}", timestamp, line);
+        // Build output can be any bytes; a bad one must not fail the build.
+        let text = String::from_utf8_lossy(&line);
+        let stamped_line = format!("[{}] {}\n", timestamp, text.trim_end_matches(['\r', '\n']));
         log_file.write_all(stamped_line.as_bytes()).await?;
     }
 
@@ -318,5 +320,29 @@ pub fn resolve_flake_ref(
         }
     } else {
         default_path.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn any_bytes_in_the_output_are_logged() {
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let mut log_file = File::create(&path).await.unwrap();
+        let script = r"printf 'bad \377 byte\ncrlf\r\nno newline' >&2; echo /nix/store/result";
+
+        let output = run_cmd_logged("sh", &["-c", script], &mut log_file).await;
+        log_file.flush().await.unwrap();
+
+        assert_eq!(output.unwrap(), "/nix/store/result");
+        let log = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<_> = log
+            .split_terminator('\n')
+            .map(|line| line.split_once("] ").unwrap().1)
+            .collect();
+        assert_eq!(lines, ["bad \u{fffd} byte", "crlf", "no newline"]);
+        assert!(log.ends_with('\n'));
     }
 }

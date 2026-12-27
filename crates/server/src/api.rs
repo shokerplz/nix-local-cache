@@ -1,21 +1,21 @@
+use crate::joblog::{self, LogEvent};
 use crate::nix;
 use crate::service::BuildService;
 use axum::{
     extract::{Path, Query, State},
-    http::{Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::{sse::Event, IntoResponse, Sse},
     routing::{get, post},
     Json, Router,
 };
-use futures::Stream;
-use nix_local_cache_common::{BuildRequest, BuildTarget, PaginatedJobs};
+use futures::StreamExt;
+use nix_local_cache_common::{BuildRequest, BuildTarget, JobStatus, PaginatedJobs};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::convert::Infallible;
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
 use tower_http::cors::{Any, CorsLayer};
 use uuid::Uuid;
 
@@ -183,6 +183,8 @@ struct LogRangeResponse {
     total_lines: usize,
     from_line: usize,
     returned_lines: usize,
+    /// Pass this as `from` to the log stream to continue after these lines.
+    end_offset: u64,
 }
 
 async fn get_job_logs_range(
@@ -197,81 +199,35 @@ async fn get_job_logs_range(
 
     let log_path = std::path::Path::new(&state.service.settings.log_dir).join(&job.log_path);
 
-    // Read the log file and count total lines
-    let file = match fs::File::open(&log_path) {
-        Ok(f) => f,
-        Err(_) => {
-            return Json(LogRangeResponse {
-                lines: vec![],
-                total_lines: 0,
-                from_line: 0,
-                returned_lines: 0,
-            })
-            .into_response()
-        }
-    };
-
-    let reader = BufReader::new(file);
     // Limit to max 500 lines per request
     let limit = params.limit.min(500);
-
-    let mut total_lines = 0;
-    let mut lines = Vec::new();
-    let mut from_line;
-
-    if params.tail {
-        let mut buffer = std::collections::VecDeque::with_capacity(limit);
-        for line in reader.lines() {
-            if let Ok(l) = line {
-                if buffer.len() == limit {
-                    buffer.pop_front();
-                }
-                buffer.push_back(l);
-                total_lines += 1;
-            }
-        }
-        lines = buffer.into();
-        from_line = if total_lines > limit {
-            total_lines - limit
-        } else {
-            0
-        };
-    } else {
-        // Forward reading
-        from_line = params.from_line;
-
-        let target_start = params.from_line;
-        let target_end = target_start + limit;
-
-        for line in reader.lines() {
-            if let Ok(l) = line {
-                if total_lines >= target_start && total_lines < target_end {
-                    lines.push(l);
-                }
-                total_lines += 1;
-            }
-        }
-
-        // Correction if from_line was out of bounds
-        if from_line > total_lines {
-            from_line = total_lines;
-        }
-    }
-
-    let returned_lines = lines.len();
+    // A log that cannot be read is shown as empty.
+    let range =
+        joblog::read_range(&log_path, params.from_line, limit, params.tail).unwrap_or_default();
 
     Json(LogRangeResponse {
-        lines,
-        total_lines,
-        from_line,
-        returned_lines,
+        returned_lines: range.lines.len(),
+        lines: range.lines,
+        total_lines: range.total_lines,
+        from_line: range.from_line,
+        end_offset: range.end_offset,
     })
     .into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct LogStreamQuery {
+    from: Option<u64>,
+}
+
+/// Streams new log output as server-sent events. An event's id is the log
+/// offset after it, so a browser that reconnects continues where it was.
+/// A `done` event ends the stream.
 async fn stream_job_logs(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
+    Query(params): Query<LogStreamQuery>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     let job = match state.service.jobs.get(&id) {
         Some(j) => j.clone(),
@@ -280,59 +236,23 @@ async fn stream_job_logs(
 
     let log_path = std::path::Path::new(&state.service.settings.log_dir).join(&job.log_path);
 
-    let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, std::io::Error>> + Send>> =
-        Box::pin(async_stream::try_stream! {
-            let mut file = match tokio::fs::File::open(&log_path).await {
-                Ok(f) => f,
-                Err(_) => {
-                    yield Event::default().data("Log file not found");
-                    return;
-                }
-            };
+    // On a reconnect the URL still has the first `from`, so the header goes first.
+    let from = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok()?.parse().ok())
+        .or(params.from);
 
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
-            let mut pos = match file.metadata().await {
-                Ok(m) => m.len(),
-                Err(_) => 0,
-            };
-
-            loop {
-                interval.tick().await;
-
-                let metadata = match file.metadata().await {
-                    Ok(m) => m,
-                    Err(_) => break,
-                };
-
-                if metadata.len() > pos {
-                     let mut buffer = vec![0; (metadata.len() - pos) as usize];
-                     if (file.read_exact(&mut buffer).await).is_ok() {
-                         pos += buffer.len() as u64;
-                         let text = String::from_utf8_lossy(&buffer);
-                         for line in text.lines() {
-                             yield Event::default().data(line);
-                         }
-                     }
-                }
-
-                // Check if job finished
-                if let Some(current_job) = state.service.jobs.get(&id) {
-                    match current_job.status {
-                         nix_local_cache_common::JobStatus::Completed | nix_local_cache_common::JobStatus::Failed => {
-                             let metadata = file.metadata().await;
-                             if let Ok(m) = metadata {
-                                 if m.len() <= pos {
-                                     break;
-                                 }
-                             } else {
-                                 break;
-                             }
-                         }
-                         _ => {}
-                    }
-                }
-            }
-        });
+    let is_finished = move || {
+        state.service.jobs.get(&id).is_none_or(|job| {
+            matches!(job.status, JobStatus::Completed | JobStatus::Failed)
+        })
+    };
+    let stream = joblog::follow(log_path, from, Duration::from_secs(1), is_finished).map(|event| {
+        Ok::<_, Infallible>(match event {
+            LogEvent::Lines { text, offset } => Event::default().id(offset.to_string()).data(text),
+            LogEvent::Done => Event::default().event("done").data("done"),
+        })
+    });
 
     Sse::new(stream)
         .keep_alive(axum::response::sse::KeepAlive::default())
@@ -396,5 +316,96 @@ async fn get_log(
 impl AppState {
     pub fn new(service: Arc<BuildService>) -> Self {
         Self { service }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Settings;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use chrono::Local;
+    use nix_local_cache_common::Job;
+    use tempfile::TempDir;
+    use tower::Service;
+
+    /// The API with one finished job that has this log.
+    async fn app_with_log(log: &str) -> (TempDir, Router, Uuid) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        fs::write(path("job.log"), log).unwrap();
+        let settings = Settings {
+            flake_path: String::new(),
+            cache_dir: path("cache"),
+            log_dir: path(""),
+            port: 0,
+            hosts: None,
+            worker_threads: 1,
+            retry_count: 1,
+            retry_delay_secs: 0,
+            arch_cores: Default::default(),
+            secret_key_file: None,
+            sqlite_db_path: path("jobs.sqlite"),
+            builders: None,
+            manifest_dir: path("manifests"),
+            gc_retention_days: None,
+        };
+        let (service, _) = BuildService::new(settings, Arc::new(nix::NixOps))
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        service.jobs.insert(
+            id,
+            Job {
+                id,
+                hosts: vec![],
+                status: JobStatus::Failed,
+                status_message: None,
+                created_at: Local::now(),
+                started_at: None,
+                finished_at: None,
+                log_path: "job.log".into(),
+                flake_ref: String::new(),
+                target_type: BuildTarget::Nixos,
+                timeout_seconds: 1,
+                results: None,
+                current_host: None,
+            },
+        );
+        (dir, app(Arc::new(AppState::new(Arc::new(service)))), id)
+    }
+
+    async fn get_body(app: &mut Router, uri: String, last_event_id: Option<&str>) -> String {
+        let mut request = Request::get(uri);
+        if let Some(id) = last_event_id {
+            request = request.header("Last-Event-ID", id);
+        }
+        let request = request.body(Body::empty()).unwrap();
+        let response = Service::call(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn log_stream_continues_after_the_loaded_lines() {
+        let (dir, mut app, id) = app_with_log("one\ntwo\n").await;
+        let range = get_body(&mut app, format!("/jobs/{id}/logs/range?tail=true"), None).await;
+        let range: serde_json::Value = serde_json::from_str(&range).unwrap();
+        assert_eq!(range["lines"], json!(["one", "two"]));
+        assert_eq!(range["end_offset"], 8);
+
+        fs::write(dir.path().join("job.log"), "one\ntwo\n10%\r20%\nlast\n").unwrap();
+        let end = "event: done\ndata: done\n\n";
+        assert_eq!(
+            get_body(&mut app, format!("/jobs/{id}/logs?from=8"), None).await,
+            format!("id: 21\ndata: 10%\ndata: 20%\ndata: last\n\n{end}")
+        );
+        // A reconnect repeats the URL and adds the last id.
+        assert_eq!(
+            get_body(&mut app, format!("/jobs/{id}/logs?from=8"), Some("16")).await,
+            format!("id: 21\ndata: last\n\n{end}")
+        );
     }
 }

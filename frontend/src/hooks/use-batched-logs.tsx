@@ -2,158 +2,123 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import axios from 'axios'
 import { API_BASE_URL } from '../lib/config'
 
-interface LogBatch {
+interface LogRange {
     lines: string[]
-    total_lines: number
     from_line: number
-    returned_lines: number
+    end_offset: number
 }
 
-interface BatchedLogsState {
-    lines: string[]
-    totalLines: number
-    loadedRanges: Set<number>
-    isLoading: boolean
-    hasMore: boolean
+const BATCH_SIZE = 200
+const RETRY_DELAY_MS = 3000
+
+async function fetchRange(
+    jobId: string,
+    params: { tail?: boolean; from_line?: number; limit: number },
+    signal: AbortSignal
+) {
+    const response = await axios.get<LogRange>(
+        `${API_BASE_URL}/jobs/${jobId}/logs/range`,
+        { params, signal }
+    )
+    return response.data
 }
 
 export function useBatchedLogs(jobId: string, isJobRunning: boolean) {
-    const [state, setState] = useState<BatchedLogsState>({
+    // One unbroken block of lines, from line `firstLine` to the end of the log
+    const [log, setLog] = useState<{ firstLine: number; lines: string[] }>({
+        firstLine: 0,
         lines: [],
-        totalLines: 0,
-        loadedRanges: new Set(),
-        isLoading: false,
-        hasMore: true,
     })
-    const [liveLines, setLiveLines] = useState<string[]>([])
-    const eventSourceRef = useRef<EventSource | null>(null)
-    const BATCH_SIZE = 200
+    const [isLoading, setIsLoading] = useState(true)
+    const sessionRef = useRef<AbortController | null>(null)
 
-    // Load a batch of logs
-    const loadBatch = useCallback(async (fromLine: number, tail: boolean = false) => {
-        // Check if already loaded using functional update to get current state
-        setState(prev => {
-            if (prev.loadedRanges.has(fromLine) && !tail) {
-                return prev // Don't start loading if already loaded
+    // A job that starts running again has a new log, so count the starts to load it again
+    const [run, setRun] = useState({ isJobRunning, starts: 0 })
+    if (run.isJobRunning !== isJobRunning) {
+        setRun({ isJobRunning, starts: run.starts + (isJobRunning ? 1 : 0) })
+    }
+
+    // Load the tail, then stream what comes after it. The server ends the stream with
+    // `done`: the job status must not end it, or the last lines would be lost.
+    useEffect(() => {
+        const session = new AbortController()
+        sessionRef.current = session
+        let eventSource: EventSource | undefined
+        let retryTimer: ReturnType<typeof setTimeout> | undefined
+        let offset = 0
+
+        const connect = () => {
+            const source = new EventSource(`${API_BASE_URL}/jobs/${jobId}/logs?from=${offset}`)
+            eventSource = source
+
+            source.onmessage = (event) => {
+                offset = Number(event.lastEventId)
+                const added = event.data.split('\n')
+                setLog(prev => ({ ...prev, lines: [...prev.lines, ...added] }))
             }
-            return { ...prev, isLoading: true }
-        })
 
-        try {
-            const params = new URLSearchParams({
-                from_line: fromLine.toString(),
-                limit: BATCH_SIZE.toString(),
-                tail: tail.toString(),
+            source.addEventListener('done', () => source.close())
+
+            // The browser reconnects after a dropped connection, but gives up on an error
+            // response, such as a 502 from the proxy while the server restarts
+            source.onerror = () => {
+                if (source.readyState === EventSource.CLOSED) {
+                    retryTimer = setTimeout(connect, RETRY_DELAY_MS)
+                }
+            }
+        }
+
+        const loadTail = () => fetchRange(jobId, { tail: true, limit: BATCH_SIZE }, session.signal)
+            .then(range => {
+                if (session.signal.aborted) return
+                setLog({ firstLine: range.from_line, lines: range.lines })
+                setIsLoading(false)
+                offset = range.end_offset
+                connect()
             })
-
-            const response = await axios.get<LogBatch>(
-                `${API_BASE_URL}/jobs/${jobId}/logs/range?${params}`
-            )
-
-            const batch = response.data
-
-            setState(prev => {
-                // Skip if already loaded (race condition check)
-                if (prev.loadedRanges.has(batch.from_line) && !tail) {
-                    return { ...prev, isLoading: false }
-                }
-
-                const newLoadedRanges = new Set(prev.loadedRanges)
-                newLoadedRanges.add(batch.from_line)
-
-                // If this is the first load or tail request, replace lines
-                if (tail || prev.lines.length === 0) {
-                    return {
-                        ...prev,
-                        lines: batch.lines,
-                        totalLines: batch.total_lines,
-                        loadedRanges: newLoadedRanges,
-                        isLoading: false,
-                        hasMore: batch.from_line > 0,
-                    }
-                }
-
-                // Prepend lines for scroll-up loading
-                return {
-                    ...prev,
-                    lines: [...batch.lines, ...prev.lines],
-                    totalLines: batch.total_lines,
-                    loadedRanges: newLoadedRanges,
-                    isLoading: false,
-                    hasMore: batch.from_line > 0,
-                }
-
-                return {
-                    ...prev,
-                    totalLines: batch.total_lines,
-                    loadedRanges: newLoadedRanges,
-                    isLoading: false,
-                }
+            .catch(error => {
+                if (session.signal.aborted) return
+                console.error('Failed to load logs:', error)
+                retryTimer = setTimeout(loadTail, RETRY_DELAY_MS)
             })
-        } catch (error) {
-            console.error('Failed to load log batch:', error)
-            setState(prev => ({ ...prev, isLoading: false }))
-        }
-    }, [jobId]) // Only depend on jobId, not state
-
-    // Initial load - get the tail
-    useEffect(() => {
-        loadBatch(0, true)
-    }, [loadBatch])
-
-    // Setup SSE for running jobs
-    useEffect(() => {
-        if (!isJobRunning) {
-            return
-        }
-
-        const eventSource = new EventSource(`${API_BASE_URL}/jobs/${jobId}/logs`)
-        eventSourceRef.current = eventSource
-
-        eventSource.onmessage = (event) => {
-            setLiveLines(prev => [...prev, event.data])
-        }
-
-        eventSource.onerror = () => {
-            eventSource.close()
-        }
+        loadTail()
 
         return () => {
-            eventSource.close()
+            session.abort()
+            clearTimeout(retryTimer)
+            eventSource?.close()
         }
-    }, [jobId, isJobRunning])
+    }, [jobId, run.starts])
 
     // Load more when scrolling to top
-    const loadMoreAbove = useCallback(() => {
-        setState(prev => {
-            if (prev.isLoading || !prev.hasMore) {
-                return prev
-            }
+    const { firstLine } = log
+    const loadMoreAbove = useCallback(async () => {
+        const signal = sessionRef.current?.signal
+        if (!signal || isLoading || firstLine === 0) return
 
-            // Calculate the next batch to load
-            const rangesArray = Array.from(prev.loadedRanges)
-            if (rangesArray.length === 0) {
-                return prev
-            }
-
-            const earliestLoadedLine = Math.min(...rangesArray)
-            const nextFromLine = Math.max(0, earliestLoadedLine - BATCH_SIZE)
-
-            // Trigger load asynchronously
-            loadBatch(nextFromLine, false)
-
-            return prev
-        })
-    }, [loadBatch])
-
-    // Combine historical and live lines
-    const allLines = [...state.lines, ...liveLines]
+        const fromLine = Math.max(0, firstLine - BATCH_SIZE)
+        setIsLoading(true)
+        try {
+            const range = await fetchRange(
+                jobId,
+                { from_line: fromLine, limit: firstLine - fromLine },
+                signal
+            )
+            if (signal.aborted) return
+            // Two scroll events can ask for the same lines; add them once
+            setLog(prev => prev.firstLine === firstLine
+                ? { firstLine: fromLine, lines: [...range.lines, ...prev.lines] }
+                : prev)
+        } catch (error) {
+            if (!signal.aborted) console.error('Failed to load earlier logs:', error)
+        }
+        if (!signal.aborted) setIsLoading(false)
+    }, [jobId, isLoading, firstLine])
 
     return {
-        lines: allLines,
-        totalLines: Math.max(state.totalLines, allLines.length),
-        isLoading: state.isLoading,
-        hasMore: state.hasMore,
+        lines: log.lines,
+        firstLine,
+        isLoading,
         loadMoreAbove,
     }
 }
